@@ -9,17 +9,27 @@ from src.evaluate import (calc_metrics, compare_methods, confusion_table,
                           detect_anomalies, get_labels, save_comparison)
 from src.models import METHODS
 
-SHOW_ROWS = 200  # сколько аномалий показывать в таблице
+SHOW_ROWS = 200        # сколько аномалий показывать в таблице
 MAX_POINTS = 2000      # сколько точек каждого типа рисовать на графике сумм
-FULL_XLSX_MAX = 100000  # полный файл предлагаем скачать, если строк не больше
+EXPORT_MAX = 20000     # максимум строк в Excel-выгрузке (CSV выгружается целиком)
 COLORS = alt.Scale(domain=["Обычные", "Аномалии"], range=["#4388D6", "#E05252"])
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def to_xlsx(df):
+    """Excel в память. xlsxwriter в разы быстрее openpyxl; если его нет - запасной вариант."""
     buf = io.BytesIO()
-    df.to_excel(buf, index=False, engine="openpyxl")
+    try:
+        import xlsxwriter  # noqa: F401
+        engine = "xlsxwriter"
+    except ImportError:
+        engine = "openpyxl"
+    df.to_excel(buf, index=False, engine=engine)
     return buf.getvalue()
+
+
+def to_csv(df):
+    return df.to_csv(index=False).encode("utf-8-sig")
 
 
 def show_single_result(res):
@@ -59,7 +69,7 @@ def show_single_result(res):
                "Это приближённое объяснение, а не внутренняя логика модели.")
     if len(anomalies) > SHOW_ROWS:
         st.caption(f"Показаны первые {SHOW_ROWS} из {len(anomalies)} записей. "
-                   "Полный список можно скачать в Excel.")
+                   "Полный список можно скачать ниже.")
 
     first = ["Score", "Почему аномально"]
     preferred = [c for c in ("ID", "Time", "Amount", "Country", "Merchant",
@@ -99,25 +109,34 @@ def show_single_result(res):
             width="stretch",
         )
 
+    # ---------- Скачивание ----------
+    st.subheader("Скачать результаты")
+
+    # CSV: готовим один раз при анализе, это быстро
     st.download_button(
-        "Скачать найденные аномалии (Excel)",
-        res["anomalies_xlsx"],
-        file_name="anomalies.xlsx",
-        mime=XLSX_MIME,
-        key="dl_anomalies",
+        f"Скачать все найденные аномалии (CSV, {len(anomalies)} строк)",
+        res["anomalies_csv"],
+        file_name="anomalies.csv",
+        mime="text/csv",
+        key="dl_csv",
     )
 
-    if res.get("full_xlsx") is not None:
+    # Excel: медленный, поэтому только по кнопке и с ограничением по строкам
+    n_exp = min(len(anomalies), EXPORT_MAX)
+    if len(anomalies) > EXPORT_MAX:
+        st.caption(f"В Excel попадут первые {EXPORT_MAX} аномалий с самым высоким Score. "
+                   "Полный список - в CSV.")
+    if st.button(f"Подготовить Excel ({n_exp} строк)", key="prep_xlsx"):
+        with st.spinner("Формирую Excel..."):
+            res["anomalies_xlsx"] = to_xlsx(anomalies.head(EXPORT_MAX))
+    if res.get("anomalies_xlsx"):
         st.download_button(
-            "Скачать весь файл с Score и Anomaly (Excel)",
-            res["full_xlsx"],
-            file_name="all_transactions_scored.xlsx",
+            "Скачать Excel",
+            res["anomalies_xlsx"],
+            file_name="anomalies.xlsx",
             mime=XLSX_MIME,
-            key="dl_full",
+            key="dl_anomalies",
         )
-    else:
-        st.caption(f"Файл больше {FULL_XLSX_MAX} строк, полная выгрузка отключена: "
-                   "скачайте список аномалий.")
 
 
 def show_comparison(comp):
@@ -261,7 +280,8 @@ if b1.button("Запустить анализ"):
             result = detect_anomalies(df, method, use_log, feature_cols, label_col, top_frac)
             seconds = time.perf_counter() - start
 
-            # всё тяжёлое считаем один раз и кладём в сессию готовым
+            # Считаем только лёгкое. Excel здесь НЕ формируется:
+            # это самая медленная часть, она вынесена на отдельную кнопку.
             sorted_all = result.sort_values("Score", ascending=False)
             anomalies = sorted_all[sorted_all["Anomaly"] == 1]
 
@@ -274,18 +294,21 @@ if b1.button("Запустить анализ"):
                     for _, g in d.groupby("Anomaly")
                 ])
 
-            anomalies_xlsx = to_xlsx(anomalies)
-            full_xlsx = to_xlsx(sorted_all) if len(result) <= FULL_XLSX_MAX else None
+            anomalies_csv = to_csv(anomalies)
 
             y = get_labels(df, label_col)
             metrics = calc_metrics(y, result["Anomaly"]) if y is not None else None
             confusion = confusion_table(y, result["Anomaly"]) if y is not None else None
+            n_total = len(result)
+
+            # освобождаем память: большие таблицы дальше не нужны
+            del result, sorted_all
 
         st.session_state["single"] = {
             "method": method, "metrics": metrics, "confusion": confusion,
-            "anomalies": anomalies, "n_total": len(result),
+            "anomalies": anomalies, "n_total": n_total,
             "amount_sample": amount_sample, "seconds": seconds,
-            "anomalies_xlsx": anomalies_xlsx, "full_xlsx": full_xlsx,
+            "anomalies_csv": anomalies_csv, "anomalies_xlsx": None,
             "top_frac": top_frac,
         }
     except Exception as e:
