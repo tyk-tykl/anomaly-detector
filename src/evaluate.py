@@ -14,6 +14,7 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import train_test_split
 
+from .features import CustomerStats, time_features
 from .models import METHODS, fit_predict_score, format_params
 from .preprocessing import add_features, build_features, clean_and_scale
 
@@ -54,9 +55,30 @@ def confusion_table(y_true, y_pred):
     )
 
 
-def prepare_X(df, feature_cols=None, label_col="Class", use_log=True):
-    X = build_features(df, feature_cols, label_col)
-    return add_features(X, "log" if use_log else "base")
+def prepare_X(df, feature_cols=None, label_col="Class", use_log=True, extra=None):
+    """Базовые признаки + временные (extra.time_col). Клиентские признаки сюда не входят:
+    они требуют fit по обучающей части и добавляются позже, см. _add_customer_stats."""
+    cols = feature_cols
+    if extra is not None and extra.enabled and extra.customer_col:
+        base = list(feature_cols) if feature_cols is not None else list(df.columns)
+        cols = [c for c in base if c != extra.customer_col]  # идентификатор - не признак
+    X = build_features(df, cols, label_col)
+    X = add_features(X, "log" if use_log else "base")
+    if extra is not None and extra.uses_time:
+        X = pd.concat([X, time_features(df, extra)], axis=1)
+    return X
+
+
+def _add_customer_stats(df, extra, X_train, X_test):
+    """Клиентские признаки: статистики считаются ТОЛЬКО по строкам X_train."""
+    if extra is None or not extra.uses_customer_stats:
+        return X_train, X_test
+    train_rows = df.loc[X_train.index]
+    stats = CustomerStats(extra.customer_col, extra.cat_cols).fit(train_rows)
+    f_train = stats.transform(train_rows)
+    f_test = stats.transform(df.loc[X_test.index])
+    return (pd.concat([X_train, f_train], axis=1),
+            pd.concat([X_test, f_test], axis=1))
 
 
 def _explain(test, columns, rows, top=3):
@@ -76,9 +98,12 @@ def top_fraction_labels(score, frac):
     return pred
 
 def detect_anomalies(df, method, use_log=True, feature_cols=None,
-                     label_col="Class", top_frac=None, params=None):
-    """params - параметры именно этого метода (например {"n_neighbors": 30})."""
-    X = prepare_X(df, feature_cols, label_col, use_log)
+                     label_col="Class", top_frac=None, params=None, extra=None):
+    """params - параметры именно этого метода (например {"n_neighbors": 30}).
+    extra - ExtraFeatures (временные и клиентские признаки) или None.
+    Здесь модель видит весь файл, поэтому статистики клиента считаются по нему же."""
+    X = prepare_X(df, feature_cols, label_col, use_log, extra)
+    X, _ = _add_customer_stats(df, extra, X, X)
     train, test = clean_and_scale(X, X)
     pred, score = fit_predict_score(method, train, test, params=params)
     if top_frac is not None:
@@ -116,12 +141,12 @@ def _top_k_metrics(y_true, score, frac=TOP_FRAC):
 
 
 def evaluate_holdout(df, method, seed=42, use_log=True,
-                     feature_cols=None, label_col="Class", params=None):
+                     feature_cols=None, label_col="Class", params=None, extra=None):
     y = get_labels(df, label_col)
     if y is None:
         raise ValueError("Для оценки нужен столбец с меткой 0/1 (оба класса).")
 
-    X = prepare_X(df, feature_cols, label_col, use_log)
+    X = prepare_X(df, feature_cols, label_col, use_log, extra)
     strat = y if y.value_counts().min() >= 2 else None
     X_tr, X_te, _, y_te = train_test_split(
         X, y, test_size=0.2, random_state=seed, stratify=strat
@@ -133,6 +158,7 @@ def evaluate_holdout(df, method, seed=42, use_log=True,
             X_te, y_te, train_size=MAX_TEST, random_state=seed, stratify=strat
         )
 
+    X_tr, X_te = _add_customer_stats(df, extra, X_tr, X_te)  # fit только по X_tr
     train, test = clean_and_scale(X_tr, X_te)
     pred, score = fit_predict_score(method, train, test, seed, params=params)
 
@@ -148,10 +174,11 @@ def evaluate_holdout(df, method, seed=42, use_log=True,
 
 
 def compare_methods(df, seeds=SEEDS, use_log=True,
-                    feature_cols=None, label_col="Class", params=None):
-    """params - словарь {название метода: {параметр: значение}}; для методов,
+                    feature_cols=None, label_col="Class", params=None, extra=None):
+    """extra - ExtraFeatures или None. params - словарь {название метода: {параметр: значение}}; для методов,
     которых в нём нет, используются значения по умолчанию."""
     params = params or {}
+    extra_text = extra.describe() if extra is not None else "нет"
     y = get_labels(df, label_col)
     rows, curves = [], []
     for m in METHODS:
@@ -160,13 +187,13 @@ def compare_methods(df, seeds=SEEDS, use_log=True,
         if y is not None:
             runs, curve = [], None
             for seed in seeds:
-                metrics, c = evaluate_holdout(df, m, seed, use_log, feature_cols, label_col, mp)
+                metrics, c = evaluate_holdout(df, m, seed, use_log, feature_cols, label_col, mp, extra)
                 runs.append(metrics)
                 if curve is None:
                     curve = c  # PR-кривая берётся из первого запуска
             runs_df = pd.DataFrame(runs)
             row = {"Алгоритм": m, "Параметры": format_params(m, mp),
-                   **runs_df[MEAN_COLS].mean().to_dict()}
+                   "Доп. признаки": extra_text, **runs_df[MEAN_COLS].mean().to_dict()}
             for c in STD_COLS:
                 row[f"{c} ±"] = runs_df[c].std()
             row["Проверочных записей"] = int(runs_df["Проверочных записей"].iloc[0])
@@ -175,8 +202,9 @@ def compare_methods(df, seeds=SEEDS, use_log=True,
             curves.append(curve.assign(Алгоритм=m))
         else:
             found = int(detect_anomalies(df, m, use_log, feature_cols, label_col,
-                                         params=mp)["Anomaly"].sum())
-            row = {"Алгоритм": m, "Параметры": format_params(m, mp), "Найдено аномалий": found}
+                                         params=mp, extra=extra)["Anomaly"].sum())
+            row = {"Алгоритм": m, "Параметры": format_params(m, mp),
+                   "Доп. признаки": extra_text, "Найдено аномалий": found}
             row["Время (сек.)"] = round(time.perf_counter() - start, 2)
         rows.append(row)
 

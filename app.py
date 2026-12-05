@@ -4,6 +4,7 @@ import streamlit as st
 from src.analysis import run_analysis
 from src.evaluate import compare_methods, save_comparison
 from src.export import to_xlsx
+from src.features import ExtraFeatures
 from src.models import DEFAULT_PARAMS, METHODS
 from src.plots import amount_chart, counts_chart, metrics_chart, pr_chart
 
@@ -78,7 +79,8 @@ def show_single_result(res):
     anomalies, n_total = res["anomalies"], res["n_total"]
 
     st.success(f"Анализ завершён: {res['method']} (расчёт занял {res['seconds']:.1f} сек.)")
-    st.caption(f"Параметры запуска: {res['params_text']}")
+    st.caption(f"Параметры запуска: {res['params_text']}. "
+               f"Дополнительные признаки: {res['extra_text']}.")
     if res.get("top_frac"):
         st.caption(f"Режим заданной доли: помечено {res['top_frac'] * 100:.1f}% записей "
                    "с самым высоким Score.")
@@ -105,7 +107,8 @@ def show_comparison(comp):
 
     st.subheader("Сравнение алгоритмов")
     st.dataframe(table, width="stretch")
-    st.caption("В столбце «Параметры» указаны настройки, с которыми запускался каждый алгоритм.")
+    st.caption("В столбцах «Параметры» и «Доп. признаки» указаны настройки, "
+               "с которыми запускался каждый алгоритм.")
 
     if "F1-score ±" in table.columns:
         st.caption("Метрики усреднены по 5 запускам с разным разбиением данных, "
@@ -220,6 +223,58 @@ def sidebar_columns(df):
     return label_col, feature_cols
 
 
+def sidebar_extra(df, label_col):
+    """Временные и клиентские признаки. По умолчанию выключены: результаты как в README."""
+    st.sidebar.subheader("Время и клиенты")
+    cols = [c for c in df.columns if c != label_col]
+
+    def guess(names):
+        return next((c for c in cols if c.lower() in names), None)
+
+    time_guess = guess(("time", "timestamp", "datetime", "date"))
+    cust_guess = guess(("customerid", "customer_id", "customer", "clientid",
+                        "client_id", "client", "userid", "user_id"))
+
+    time_col, window_sec = None, 3600
+    if st.sidebar.checkbox(
+            "Временные признаки", value=False,
+            help="Интервал от предыдущей операции, число операций за окно, ночная операция. "
+                 "Если выбран столбец клиента - то же самое по клиенту. Используют только "
+                 "прошлые записи."):
+        time_col = st.sidebar.selectbox(
+            "Столбец времени", cols, index=cols.index(time_guess) if time_guess else 0,
+            help="Число секунд (как в Kaggle-датасете) или дата и время.")
+        window_sec = 60 * st.sidebar.slider("Окно для числа операций, минут", 1, 1440, 60)
+
+    options = ["— нет —"] + cols
+    cust_choice = st.sidebar.selectbox(
+        "Столбец клиента (необязательно)", options,
+        index=options.index(cust_guess) if cust_guess else 0,
+        help="Нужен для признаков «на клиента». В открытом Kaggle-датасете такого столбца нет.")
+    customer_col = None if cust_choice == "— нет —" else cust_choice
+
+    customer_stats, cat_cols = False, ()
+    if customer_col is not None and "Amount" in df.columns:
+        customer_stats = st.sidebar.checkbox(
+            "Признаки по истории клиента", value=False,
+            help="Отклонение суммы от обычных трат клиента, z-score суммы внутри клиента, "
+                 "насколько страна и категория обычны для него. При сравнении алгоритмов "
+                 "история считается только по обучающей части, при обычном анализе - по всему файлу.")
+        if customer_stats:
+            cands = [c for c in cols if c not in (customer_col, "Amount")]
+            defaults = [c for c in cands if c.lower() in ("country", "category")]
+            cat_cols = tuple(st.sidebar.multiselect(
+                "Столбцы для «обычности» у клиента", cands, default=defaults,
+                key=f"cust_cats_{customer_col}"))
+    elif customer_col is not None:
+        st.sidebar.caption("Для признаков по истории клиента нужен столбец Amount.")
+
+    extra = ExtraFeatures(time_col=time_col, customer_col=customer_col,
+                          customer_stats=customer_stats, cat_cols=cat_cols,
+                          window_sec=window_sec)
+    return extra if extra.enabled else None
+
+
 # ---------- Загрузка файла ----------
 def load_file():
     uploaded = st.file_uploader("Выберите CSV-файл с транзакциями", type=["csv"])
@@ -249,6 +304,7 @@ st.divider()
 method, use_log, top_frac, params = sidebar_settings()
 df = load_file()
 label_col, feature_cols = sidebar_columns(df)
+extra = sidebar_extra(df, label_col)
 if not feature_cols:
     st.warning("Выберите хотя бы один признак в боковой панели.")
     st.stop()
@@ -267,7 +323,7 @@ if b1.button("Запустить анализ"):
     try:
         with st.spinner("Идёт анализ..."):
             st.session_state["single"] = run_analysis(
-                df, method, use_log, feature_cols, label_col, top_frac, params[method])
+                df, method, use_log, feature_cols, label_col, top_frac, params[method], extra=extra)
     except Exception as e:
         st.error(f"Ошибка при анализе: {e}")
 
@@ -275,7 +331,7 @@ if b2.button("Сравнить все алгоритмы"):
     try:
         with st.spinner("Сравниваю алгоритмы..."):
             comp = compare_methods(df, use_log=use_log, feature_cols=feature_cols,
-                                   label_col=label_col, params=params)
+                                   label_col=label_col, params=params, extra=extra)
             save_comparison(comp[0])
             st.session_state["comparison"] = comp
     except Exception as e:

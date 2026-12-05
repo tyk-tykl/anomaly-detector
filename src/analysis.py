@@ -23,17 +23,19 @@ def _amount_sample(result, max_points=MAX_POINTS):
 
 
 def run_analysis(df, method, use_log=True, feature_cols=None,
-                 label_col=None, top_frac=None, params=None):
+                 label_col=None, top_frac=None, params=None, extra=None):
     """Запускает алгоритм и возвращает готовый к показу результат (словарь).
 
     params - параметры выбранного метода (например {"nu": 0.1}); то, что не указано,
     берётся из DEFAULT_PARAMS. Использованные значения возвращаются в результате.
 
+    extra - ExtraFeatures (временные и клиентские признаки) или None.
+
     Excel здесь намеренно не формируется: он медленный и делается по кнопке.
     """
     resolved = resolve_params(method, params)  # проверка значений до тяжёлого расчёта
     start = time.perf_counter()
-    result = detect_anomalies(df, method, use_log, feature_cols, label_col, top_frac, resolved)
+    result = detect_anomalies(df, method, use_log, feature_cols, label_col, top_frac, resolved, extra)
     seconds = time.perf_counter() - start
 
     sorted_all = result.sort_values("Score", ascending=False)
@@ -44,6 +46,7 @@ def run_analysis(df, method, use_log=True, feature_cols=None,
         "method": method,
         "params": resolved,
         "params_text": format_params(method, resolved),
+        "extra_text": extra.describe() if extra is not None else "нет",
         "seconds": seconds,
         "top_frac": top_frac,
         "n_total": len(result),
