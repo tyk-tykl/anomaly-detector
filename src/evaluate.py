@@ -14,7 +14,7 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import train_test_split
 
-from .models import METHODS, fit_predict_score
+from .models import METHODS, fit_predict_score, format_params
 from .preprocessing import add_features, build_features, clean_and_scale
 
 MAX_TEST = 100000
@@ -76,10 +76,11 @@ def top_fraction_labels(score, frac):
     return pred
 
 def detect_anomalies(df, method, use_log=True, feature_cols=None,
-                     label_col="Class", top_frac=None):
+                     label_col="Class", top_frac=None, params=None):
+    """params - параметры именно этого метода (например {"n_neighbors": 30})."""
     X = prepare_X(df, feature_cols, label_col, use_log)
     train, test = clean_and_scale(X, X)
-    pred, score = fit_predict_score(method, train, test)
+    pred, score = fit_predict_score(method, train, test, params=params)
     if top_frac is not None:
         pred = top_fraction_labels(score, top_frac)
 
@@ -115,7 +116,7 @@ def _top_k_metrics(y_true, score, frac=TOP_FRAC):
 
 
 def evaluate_holdout(df, method, seed=42, use_log=True,
-                     feature_cols=None, label_col="Class"):
+                     feature_cols=None, label_col="Class", params=None):
     y = get_labels(df, label_col)
     if y is None:
         raise ValueError("Для оценки нужен столбец с меткой 0/1 (оба класса).")
@@ -133,7 +134,7 @@ def evaluate_holdout(df, method, seed=42, use_log=True,
         )
 
     train, test = clean_and_scale(X_tr, X_te)
-    pred, score = fit_predict_score(method, train, test, seed)
+    pred, score = fit_predict_score(method, train, test, seed, params=params)
 
     metrics = {
         **calc_metrics(y_te, pred),
@@ -147,20 +148,25 @@ def evaluate_holdout(df, method, seed=42, use_log=True,
 
 
 def compare_methods(df, seeds=SEEDS, use_log=True,
-                    feature_cols=None, label_col="Class"):
+                    feature_cols=None, label_col="Class", params=None):
+    """params - словарь {название метода: {параметр: значение}}; для методов,
+    которых в нём нет, используются значения по умолчанию."""
+    params = params or {}
     y = get_labels(df, label_col)
     rows, curves = [], []
     for m in METHODS:
+        mp = params.get(m)
         start = time.perf_counter()
         if y is not None:
             runs, curve = [], None
             for seed in seeds:
-                metrics, c = evaluate_holdout(df, m, seed, use_log, feature_cols, label_col)
+                metrics, c = evaluate_holdout(df, m, seed, use_log, feature_cols, label_col, mp)
                 runs.append(metrics)
                 if curve is None:
                     curve = c  # PR-кривая берётся из первого запуска
             runs_df = pd.DataFrame(runs)
-            row = {"Алгоритм": m, **runs_df[MEAN_COLS].mean().to_dict()}
+            row = {"Алгоритм": m, "Параметры": format_params(m, mp),
+                   **runs_df[MEAN_COLS].mean().to_dict()}
             for c in STD_COLS:
                 row[f"{c} ±"] = runs_df[c].std()
             row["Проверочных записей"] = int(runs_df["Проверочных записей"].iloc[0])
@@ -168,8 +174,9 @@ def compare_methods(df, seeds=SEEDS, use_log=True,
             row["Время (сек.)"] = round((time.perf_counter() - start) / len(seeds), 2)
             curves.append(curve.assign(Алгоритм=m))
         else:
-            found = int(detect_anomalies(df, m, use_log, feature_cols, label_col)["Anomaly"].sum())
-            row = {"Алгоритм": m, "Найдено аномалий": found}
+            found = int(detect_anomalies(df, m, use_log, feature_cols, label_col,
+                                         params=mp)["Anomaly"].sum())
+            row = {"Алгоритм": m, "Параметры": format_params(m, mp), "Найдено аномалий": found}
             row["Время (сек.)"] = round(time.perf_counter() - start, 2)
         rows.append(row)
 

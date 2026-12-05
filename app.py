@@ -4,7 +4,7 @@ import streamlit as st
 from src.analysis import run_analysis
 from src.evaluate import compare_methods, save_comparison
 from src.export import to_xlsx
-from src.models import METHODS
+from src.models import DEFAULT_PARAMS, METHODS
 from src.plots import amount_chart, counts_chart, metrics_chart, pr_chart
 
 SHOW_ROWS = 200     # сколько аномалий показывать в таблице
@@ -78,6 +78,7 @@ def show_single_result(res):
     anomalies, n_total = res["anomalies"], res["n_total"]
 
     st.success(f"Анализ завершён: {res['method']} (расчёт занял {res['seconds']:.1f} сек.)")
+    st.caption(f"Параметры запуска: {res['params_text']}")
     if res.get("top_frac"):
         st.caption(f"Режим заданной доли: помечено {res['top_frac'] * 100:.1f}% записей "
                    "с самым высоким Score.")
@@ -104,6 +105,7 @@ def show_comparison(comp):
 
     st.subheader("Сравнение алгоритмов")
     st.dataframe(table, width="stretch")
+    st.caption("В столбце «Параметры» указаны настройки, с которыми запускался каждый алгоритм.")
 
     if "F1-score ±" in table.columns:
         st.caption("Метрики усреднены по 5 запускам с разным разбиением данных, "
@@ -133,11 +135,55 @@ def show_comparison(comp):
 
 
 # ---------- Боковая панель ----------
+def sidebar_params():
+    """Параметры всех алгоритмов: {название: {параметр: значение}}.
+
+    Значения по умолчанию совпадают с DEFAULT_PARAMS, поэтому, пока ничего не
+    тронуто, результаты те же, что в README.
+    """
+    d = DEFAULT_PARAMS
+    params = {}
+    with st.sidebar.expander("Параметры алгоритмов"):
+        st.caption("«Запустить анализ» использует параметры выбранного алгоритма, "
+                   "«Сравнить все алгоритмы» - параметры всех четырёх.")
+
+        st.markdown("**Z-score**")
+        params["Z-score"] = {"threshold": st.slider(
+            "Порог |z|", 1.0, 6.0, d["Z-score"]["threshold"], 0.1,
+            help="Запись аномальна, если хотя бы один признак отклоняется "
+                 "от среднего больше чем на столько стандартных отклонений.")}
+
+        st.markdown("**Isolation Forest**")
+        n_trees = st.slider("Число деревьев", 50, 500,
+                            d["Isolation Forest"]["n_estimators"], 50)
+        auto = st.checkbox("contamination: автоматически", value=True,
+                           help="Автоматически - порог по умолчанию из scikit-learn. "
+                                "Иначе можно задать ожидаемую долю аномалий.")
+        if auto:
+            contamination = "auto"
+        else:
+            contamination = st.slider("Ожидаемая доля аномалий, %", 0.1, 20.0, 1.0, 0.1) / 100
+        params["Isolation Forest"] = {"n_estimators": n_trees, "contamination": contamination}
+
+        st.markdown("**LOF**")
+        params["LOF"] = {"n_neighbors": st.slider(
+            "Число соседей (n_neighbors)", 5, 100, d["LOF"]["n_neighbors"], 1,
+            help="Больше соседей - сглаженнее оценка плотности, меньше - чувствительнее "
+                 "к мелким локальным группам.")}
+
+        st.markdown("**One-Class SVM**")
+        params["One-Class SVM"] = {"nu": st.slider(
+            "nu", 0.01, 0.5, d["One-Class SVM"]["nu"], 0.01,
+            help="Верхняя граница доли записей, которые модель допускает считать выбросами.")}
+    return params
+
+
 def sidebar_settings():
     method = st.sidebar.selectbox("Выберите алгоритм", METHODS)
     use_log = st.sidebar.checkbox(
         "Логарифм суммы (log1p)", value=True,
         help="Суммы распределены асимметрично, логарифм делает их ближе к симметричным.")
+    params = sidebar_params()
     budget_mode = st.sidebar.radio(
         "Сколько записей помечать",
         ["По умолчанию алгоритма", "Заданная доля"],
@@ -148,7 +194,7 @@ def sidebar_settings():
     if budget_mode == "Заданная доля":
         pct = st.sidebar.slider("Доля помечаемых записей, %", 0.1, 10.0, 1.0, 0.1)
         top_frac = pct / 100
-    return method, use_log, top_frac
+    return method, use_log, top_frac, params
 
 
 def sidebar_columns(df):
@@ -200,7 +246,7 @@ st.title("Детектор аномалий")
 st.write("Обнаружение необычных транзакций статистическими методами и машинным обучением.")
 st.divider()
 
-method, use_log, top_frac = sidebar_settings()
+method, use_log, top_frac, params = sidebar_settings()
 df = load_file()
 label_col, feature_cols = sidebar_columns(df)
 if not feature_cols:
@@ -221,15 +267,15 @@ if b1.button("Запустить анализ"):
     try:
         with st.spinner("Идёт анализ..."):
             st.session_state["single"] = run_analysis(
-                df, method, use_log, feature_cols, label_col, top_frac)
+                df, method, use_log, feature_cols, label_col, top_frac, params[method])
     except Exception as e:
         st.error(f"Ошибка при анализе: {e}")
 
 if b2.button("Сравнить все алгоритмы"):
     try:
         with st.spinner("Сравниваю алгоритмы..."):
-            comp = compare_methods(df, use_log=use_log,
-                                   feature_cols=feature_cols, label_col=label_col)
+            comp = compare_methods(df, use_log=use_log, feature_cols=feature_cols,
+                                   label_col=label_col, params=params)
             save_comparison(comp[0])
             st.session_state["comparison"] = comp
     except Exception as e:
