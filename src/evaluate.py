@@ -140,6 +140,21 @@ def _top_k_metrics(y_true, score, frac=TOP_FRAC):
     }
 
 
+def split_holdout(X, y, seed):
+    """Разбиение 80/20 (со стратификацией, если классов достаточно). Проверочная часть
+    при необходимости уменьшается до MAX_TEST записей. Возвращает X_train, X_test, y_test."""
+    strat = y if y.value_counts().min() >= 2 else None
+    X_tr, X_te, _, y_te = train_test_split(
+        X, y, test_size=0.2, random_state=seed, stratify=strat
+    )
+    if len(X_te) > MAX_TEST:
+        strat = y_te if y_te.value_counts().min() >= 2 else None
+        X_te, _, y_te, _ = train_test_split(
+            X_te, y_te, train_size=MAX_TEST, random_state=seed, stratify=strat
+        )
+    return X_tr, X_te, y_te
+
+
 def evaluate_holdout(df, method, seed=42, use_log=True,
                      feature_cols=None, label_col="Class", params=None, extra=None):
     y = get_labels(df, label_col)
@@ -147,17 +162,7 @@ def evaluate_holdout(df, method, seed=42, use_log=True,
         raise ValueError("Для оценки нужен столбец с меткой 0/1 (оба класса).")
 
     X = prepare_X(df, feature_cols, label_col, use_log, extra)
-    strat = y if y.value_counts().min() >= 2 else None
-    X_tr, X_te, _, y_te = train_test_split(
-        X, y, test_size=0.2, random_state=seed, stratify=strat
-    )
-
-    if len(X_te) > MAX_TEST:
-        strat = y_te if y_te.value_counts().min() >= 2 else None
-        X_te, _, y_te, _ = train_test_split(
-            X_te, y_te, train_size=MAX_TEST, random_state=seed, stratify=strat
-        )
-
+    X_tr, X_te, y_te = split_holdout(X, y, seed)
     X_tr, X_te = _add_customer_stats(df, extra, X_tr, X_te)  # fit только по X_tr
     train, test = clean_and_scale(X_tr, X_te)
     pred, score = fit_predict_score(method, train, test, seed, params=params)

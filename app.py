@@ -2,11 +2,14 @@ import pandas as pd
 import streamlit as st
 
 from src.analysis import run_analysis
-from src.evaluate import compare_methods, save_comparison
+from src.comparison import (feature_profile, only_one_records, overlap_analysis,
+                            run_method_comparison, save_ensemble)
+from src.evaluate import SEEDS, compare_methods, save_comparison
 from src.export import to_xlsx
 from src.features import ExtraFeatures
 from src.models import DEFAULT_PARAMS, METHODS
-from src.plots import amount_chart, counts_chart, metrics_chart, pr_chart
+from src.plots import (amount_chart, combos_chart, counts_chart, metrics_chart,
+                       overlap_heatmap, pr_chart)
 
 SHOW_ROWS = 200     # сколько аномалий показывать в таблице
 EXPORT_MAX = 20000  # максимум строк в Excel-выгрузке (CSV выгружается целиком)
@@ -135,6 +138,88 @@ def show_comparison(comp):
             "случайного угадывания. Avg Precision в таблице - площадь под кривой."
         )
         st.altair_chart(pr_chart(curves, baseline), width="stretch")
+
+
+def show_ensemble(res):
+    table, v = res["table"], res["verdict"]
+    st.markdown("**Ансамбль и отдельные методы**")
+    st.caption("Ансамбль: у каждого метода записи ранжируются по Score, затем ранги усредняются. "
+               "Так методы с разными шкалами Score вносят одинаковый вклад. Метрики усреднены по "
+               f"{len(SEEDS)} разбиениям, ± - стандартное отклонение. В ансамбль входят: "
+               + ", ".join(res["ens_methods"]) + ".")
+    st.dataframe(table.round(4), width="stretch")
+    st.bar_chart(table.set_index("Алгоритм")["Avg Precision"])
+    if v["mean_gap"] > 0:
+        verdict = "лучше"
+    else:
+        verdict = "не лучше"
+    st.info(f"По Avg Precision ансамбль {verdict} лучшего одиночного метода ({v['best_method']}): "
+            f"{v['ensemble_ap']:.3f} против {v['best_ap']:.3f}. "
+            f"В отдельных разбиениях ансамбль впереди в {v['wins']} из {v['n']}.")
+    st.download_button("Скачать таблицу ансамбля (Excel)", to_xlsx(table.round(4)),
+                       file_name="ensemble_comparison.xlsx", mime=XLSX_MIME, key="dl_ensemble")
+
+
+def show_overlaps(res, df):
+    ms = res["scores"]
+    st.markdown("**Пересечения: кто какие записи нашёл**")
+    if ms.holdout:
+        st.caption(f"Считается на проверочной выборке одного разбиения ({len(ms.scores)} записей, "
+                   f"seed={ms.seed}).")
+    else:
+        st.caption(f"Метки нет, поэтому считается на всём файле ({len(ms.scores)} записей).")
+
+    c1, c2 = st.columns(2)
+    pct = c1.slider("Доля записей, которые помечает каждый метод, %", 0.1, 10.0, 1.0, 0.1,
+                    key="ov_frac",
+                    help="Каждый метод помечает записи с самым высоким Score, поэтому списки "
+                         "всех методов одной длины и их можно сравнивать.")
+    incl = c2.checkbox("Добавить ансамбль как ещё один метод", value=False, key="ov_ens")
+    ov = overlap_analysis(ms, pct / 100, include_ensemble=incl, ensemble_methods=res["ens_methods"])
+    flags = ov["flags"]
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Помечает каждый метод", ov["k"])
+    m2.metric("Нашёл хотя бы один", int(flags.any(axis=1).sum()))
+    m3.metric("Нашли все", int(flags.all(axis=1).sum()))
+
+    h1, h2 = st.columns(2)
+    h1.altair_chart(overlap_heatmap(ov["pair_jaccard"], ov["pair_counts"]), width="stretch")
+    h2.altair_chart(combos_chart(ov["combos"]), width="stretch")
+
+    st.write("Сколько методов нашло запись")
+    st.dataframe(ov["by_count"], width="stretch")
+    if ms.y is not None:
+        st.caption("Чем больше методов согласны, тем выше доля настоящих аномалий: "
+                   "согласие нескольких методов - хороший признак.")
+    st.write("Все комбинации методов")
+    st.dataframe(ov["combos"], width="stretch")
+
+    st.markdown("**Записи, которые нашёл только один метод**")
+    st.dataframe(ov["only_one"], width="stretch")
+    method = st.selectbox("Показать записи, найденные только методом", list(flags.columns),
+                          key="ov_method")
+    prof = feature_profile(ms, ov, method)
+    if prof.empty:
+        st.info("Этот метод не нашёл ничего, чего не нашли бы другие.")
+        return
+    st.caption("Какие признаки чаще всего входят в тройку главных отклонений у этих записей "
+               "(доля записей). Это показывает, в чём метод «видит» необычность.")
+    st.bar_chart(prof.head(8))
+    rec = only_one_records(ms, ov, method, df)
+    first = ["Score метода", "Главные отклонения"]
+    preferred = [c for c in ("ID", "Time", "Amount", "Country", "Merchant", "Category",
+                             "Class", "is_fraud") if c in rec.columns]
+    st.dataframe(rec[first + (preferred or [c for c in rec.columns if c not in first][:6])],
+                 width="stretch")
+
+
+def show_method_comparison(res, df):
+    if res["table"] is not None:
+        show_ensemble(res)
+    else:
+        st.info("Метки нет, поэтому качество ансамбля посчитать нельзя: показаны только пересечения.")
+    show_overlaps(res, df)
 
 
 # ---------- Боковая панель ----------
@@ -313,32 +398,62 @@ st.success("Файл успешно загружен!")
 c1, c2 = st.columns(2)
 c1.metric("Строк", len(df))
 c2.metric("Столбцов", len(df.columns))
-st.dataframe(df.head(10), width="stretch")
-st.divider()
+with st.expander("Показать первые 10 строк файла"):
+    st.dataframe(df.head(10), width="stretch")
 
-st.subheader("Анализ транзакций")
-b1, b2 = st.columns(2)
+tab_one, tab_algos, tab_methods = st.tabs(
+    ["Анализ", "Сравнение алгоритмов", "Методы друг с другом"])
 
-if b1.button("Запустить анализ"):
-    try:
-        with st.spinner("Идёт анализ..."):
-            st.session_state["single"] = run_analysis(
-                df, method, use_log, feature_cols, label_col, top_frac, params[method], extra=extra)
-    except Exception as e:
-        st.error(f"Ошибка при анализе: {e}")
+# ---------- Вкладка 1: один алгоритм ----------
+with tab_one:
+    st.write(f"Запускает выбранный в боковой панели алгоритм (**{method}**) и показывает "
+             "найденные аномалии с объяснением.")
+    if st.button("Запустить анализ"):
+        try:
+            with st.spinner("Идёт анализ..."):
+                st.session_state["single"] = run_analysis(
+                    df, method, use_log, feature_cols, label_col, top_frac, params[method],
+                    extra=extra)
+        except Exception as e:
+            st.error(f"Ошибка при анализе: {e}")
+    if "single" in st.session_state:
+        show_single_result(st.session_state["single"])
 
-if b2.button("Сравнить все алгоритмы"):
-    try:
-        with st.spinner("Сравниваю алгоритмы..."):
-            comp = compare_methods(df, use_log=use_log, feature_cols=feature_cols,
-                                   label_col=label_col, params=params, extra=extra)
-            save_comparison(comp[0])
-            st.session_state["comparison"] = comp
-    except Exception as e:
-        st.error(f"Ошибка при сравнении: {e}")
+# ---------- Вкладка 2: сравнение алгоритмов по качеству ----------
+with tab_algos:
+    st.write("Запускает все четыре алгоритма на отложенной выборке (5 разбиений) и сравнивает "
+             "качество и время работы. Нужен столбец с меткой 0/1; без него покажет только "
+             "число найденных аномалий.")
+    if st.button("Сравнить все алгоритмы"):
+        try:
+            with st.spinner("Сравниваю алгоритмы..."):
+                comp = compare_methods(df, use_log=use_log, feature_cols=feature_cols,
+                                       label_col=label_col, params=params, extra=extra)
+                save_comparison(comp[0])
+                st.session_state["comparison"] = comp
+        except Exception as e:
+            st.error(f"Ошибка при сравнении: {e}")
+    if "comparison" in st.session_state:
+        show_comparison(st.session_state["comparison"])
 
-if "single" in st.session_state:
-    show_single_result(st.session_state["single"])
-
-if "comparison" in st.session_state:
-    show_comparison(st.session_state["comparison"])
+# ---------- Вкладка 3: методы друг с другом ----------
+with tab_methods:
+    st.write("Чем методы отличаются: какие записи находят сразу несколько методов, какие только "
+             "один, и даёт ли выигрыш ансамбль. Все методы запускаются на одних и тех же данных.")
+    ens_methods = st.multiselect("Методы в ансамбле", METHODS, default=METHODS)
+    if st.button("Сравнить методы друг с другом"):
+        if len(ens_methods) < 2:
+            st.warning("Для ансамбля выберите хотя бы два метода.")
+        else:
+            try:
+                with st.spinner("Запускаю все методы..."):
+                    res = run_method_comparison(
+                        df, METHODS, SEEDS, use_log, feature_cols, label_col, params, extra,
+                        ensemble_methods=ens_methods)
+                    if res["table"] is not None:
+                        save_ensemble(res["table"])
+                    st.session_state["methods_compare"] = res
+            except Exception as e:
+                st.error(f"Ошибка при сравнении методов: {e}")
+    if "methods_compare" in st.session_state:
+        show_method_comparison(st.session_state["methods_compare"], df)
